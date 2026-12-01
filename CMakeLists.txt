@@ -12,6 +12,7 @@ set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/glfw)
 
 
+include_directories(src)
 include_directories(third_party/imgui)
 include_directories(third_party/imgui/backends)
 include_directories(third_party/implot)
@@ -22,6 +23,11 @@ find_package(SoapySDR REQUIRED)
 
 add_executable(main 
     src/main.cpp
+    src/app_state.cpp
+    src/dsp.cpp
+    src/pcm_player.cpp
+    src/sdr_worker.cpp
+    src/gui.cpp
 
     third_party/imgui/imgui.cpp
     third_party/imgui/imgui_demo.cpp
