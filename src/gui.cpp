@@ -71,10 +71,11 @@ void render_status_bar(SharedState &state, int win_w)
     ImGui::SameLine();
     ImGui::Text("%s", st.c_str());
 
-    ImGui::SameLine(win_w - 460.0f);
+    ImGui::SameLine(win_w - 560.0f);
     int peak = state.rx_peak.load();
     double barker_hz = state.barker_cfo_hz.load();
-    ImGui::Text("Пик RX: %4d / 2047  |  CFO (Баркер): %+.1f Гц", peak, barker_hz);
+    double costas_hz = state.costas_cfo_hz.load();
+    ImGui::Text("Пик RX: %4d / 2047 | Баркер: %+.1f Гц | Костас: %+.1f Гц", peak, barker_hz, costas_hz);
 }
 
 void render_source_selector(SharedState &state, GuiContext &ctx)
@@ -380,6 +381,28 @@ void render_sync_and_constellation_controls(SharedState &state)
     if (ImGui::Button("Сброс CFO Баркера", ImVec2(-1, 0)))
     {
         state.cfo_sync_reset = true;
+        mark_scrub_dirty_if_paused(state);
+    }
+
+    // Петля Костаса 2-го порядка
+    bool costas_on = state.costas_enabled.load();
+    if (ImGui::Checkbox("Петля Костаса (PLL)", &costas_on))
+    {
+        state.costas_enabled = costas_on;
+        mark_scrub_dirty_if_paused(state);
+    }
+
+    float c_alpha = state.costas_alpha.load();
+    if (ImGui::SliderFloat("Костас Alpha", &c_alpha, 0.001f, 0.300f, "%.3f"))
+    {
+        state.costas_alpha = c_alpha;
+        mark_scrub_dirty_if_paused(state);
+    }
+
+    float c_beta = state.costas_beta.load();
+    if (ImGui::SliderFloat("Костас Beta", &c_beta, 0.0001f, 0.0500f, "%.4f"))
+    {
+        state.costas_beta = c_beta;
         mark_scrub_dirty_if_paused(state);
     }
 

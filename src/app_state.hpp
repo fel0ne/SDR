@@ -53,6 +53,13 @@ struct SharedState {
     std::atomic<int>  barker_skip_L{1};           // Параметр L (пропуск первых L символов МСИ канала)
     std::atomic<bool> cfo_sync_reset{false};      // Сброс накопленного состояния частотной синхры
 
+    // Параметры петли Костаса (2-й порядок)
+    std::atomic<bool>  costas_enabled{true};
+    std::atomic<float> costas_alpha{0.08f};
+    std::atomic<float> costas_beta{0.002f};
+    double costas_phase = 0.0;
+    double costas_freq  = 0.0;
+
     // Состояние частотной синхронизации между буферами
     double cfo_eps_sample = 0.0;
     double cfo_phase_acc  = 0.0;
@@ -95,6 +102,7 @@ struct SharedState {
     std::atomic<int>    rx_peak{0};
     std::atomic<double> cfo_khz{0.0};
     std::atomic<double> barker_cfo_hz{0.0};
+    std::atomic<double> costas_cfo_hz{0.0};
 
     std::mutex status_mutex;
     std::string status_text = "Отключено. Выберите PlutoSDR или загрузите .pcm файл";

@@ -319,6 +319,66 @@ void run_barker_cfo_sync(SharedState &state,
     state.barker_cfo_hz = est_hz_out;
 }
 
+// Петля Костаса 2-го порядка для доводки остаточного CFO и фазы (BPSK / QPSK)
+void run_costas_loop(SharedState &state,
+                     std::vector<Complex> &filt,
+                     int use_qpsk,
+                     bool reset_state,
+                     double &freq_hz_out)
+{
+    if (reset_state)
+    {
+        state.costas_phase = 0.0;
+        state.costas_freq  = 0.0;
+    }
+
+    double alpha = (double)state.costas_alpha.load();
+    double beta  = (double)state.costas_beta.load();
+    double phase = state.costas_phase;
+    double freq  = state.costas_freq;
+
+    const double two_pi = 2.0 * M_PI;
+    for (size_t i = 0; i < filt.size(); i++)
+    {
+        Complex sample = filt[i] * std::exp(Complex(0.0, -phase));
+        filt[i] = sample;
+
+        double re = sample.real();
+        double im = sample.imag();
+        double pwr = re * re + im * im;
+        if (pwr < 1e-6)
+            continue;
+
+        double error = 0.0;
+        if (use_qpsk)
+        {
+            double s_re = (re >= 0.0) ? 1.0 : -1.0;
+            double s_im = (im >= 0.0) ? 1.0 : -1.0;
+            error = (s_re * im - s_im * re) / (std::sqrt(pwr) + 1e-9);
+        }
+        else
+        {
+            error = (re * im) / (pwr + 1e-9);
+        }
+
+        freq  += beta * error;
+        phase += freq + alpha * error;
+
+        if (phase >= two_pi || phase < 0.0)
+        {
+            phase = std::fmod(phase, two_pi);
+            if (phase < 0.0)
+                phase += two_pi;
+        }
+    }
+
+    state.costas_phase = phase;
+    state.costas_freq  = freq;
+
+    freq_hz_out = freq * SAMPLE_RATE / two_pi;
+    state.costas_cfo_hz = freq_hz_out;
+}
+
 inline double gardner_ted(const std::vector<double> &x, const std::vector<double> &y, int k, int Ts, int tau_hat)
 {
     int prev = (int)((k - 1) * Ts + tau_hat);
@@ -569,13 +629,28 @@ void process_symbol_sync(SharedState &state,
     // 2. Согласованный фильтр: скользящее среднее длины sps
     std::vector<Complex> filt = apply_matched_filter(rx, sps);
 
-    // 3. Частотная и фазовая синхронизация по преамбуле Баркера
+    // 3. Частотная и фазовая синхронизация по преамбуле Баркера + петля Костаса
     bool has_cfo_est = false;
     double cfo_est_hz = 0.0;
     if (state.cfo_sync_enabled.load())
     {
         run_barker_cfo_sync(state, filt, sps, replace_constellation, cfo_est_hz);
         has_cfo_est = true;
+    }
+
+    if (state.costas_enabled.load())
+    {
+        double costas_hz = 0.0;
+        run_costas_loop(state, filt, state.use_qpsk.load(), replace_constellation, costas_hz);
+        if (!has_cfo_est)
+        {
+            cfo_est_hz = costas_hz;
+            has_cfo_est = true;
+        }
+        else
+        {
+            cfo_est_hz += costas_hz;
+        }
     }
 
     std::vector<double> filt_i(num_samples);
