@@ -419,6 +419,8 @@ void demodulate_window_syms(const std::vector<Complex> &mf,
     }
 }
 
+std::vector<double> build_barker_pattern(int sps, int copies);
+
 void decode_chunks_from_window(SharedState &state,
                                const std::vector<Complex> &rx,
                                int sps,
@@ -432,7 +434,7 @@ void decode_chunks_from_window(SharedState &state,
     window.insert(window.end(), state.rx_prev_window.begin(), state.rx_prev_window.end());
     window.insert(window.end(), rx.begin(), rx.end());
 
-    const size_t keep_overlap = 2400;
+    const size_t keep_overlap = 4200;
     if (window.size() > keep_overlap)
         state.rx_prev_window.assign(window.end() - keep_overlap, window.end());
     else
@@ -454,6 +456,7 @@ void decode_chunks_from_window(SharedState &state,
 
     int copies = (state.preamble_mode.load() == 0) ? 2 : 1;
     size_t pre_syms = BARKER13.size() * (size_t)copies;
+    size_t pat_len = pre_syms * (size_t)sps;
     size_t syms_per_byte = use_qpsk ? 4 : 8;
     size_t min_total_syms = pre_syms + 9 * syms_per_byte;
     size_t min_samples = (size_t)(sps - 1) + (min_total_syms - 1) * (size_t)sps + 1;
@@ -461,6 +464,7 @@ void decode_chunks_from_window(SharedState &state,
     if (mf.size() < min_samples)
         return;
 
+    std::vector<double> pat = build_barker_pattern(sps, copies);
     std::vector<double> diff_w(pre_syms, 0.0);
     for (size_t m = 1; m < pre_syms; m++)
         diff_w[m] = (double)(BARKER13[m % BARKER13.size()] * BARKER13[(m - 1) % BARKER13.size()]);
@@ -481,7 +485,7 @@ void decode_chunks_from_window(SharedState &state,
             d_norm_sum += std::norm(d);
             prev_s = cur_s;
         }
-        if (e_sum < (double)pre_syms * 50.0)
+        if (e_sum < 1e-3)
             return 0.0;
         double denom = std::sqrt(d_norm_sum * (double)(pre_syms - 1)) + 1e-9;
         return std::abs(dsum_out) / denom;
@@ -492,7 +496,7 @@ void decode_chunks_from_window(SharedState &state,
     {
         Complex dsum;
         double score = eval_preamble_score(i, dsum);
-        if (score < 0.70)
+        if (score < 0.56)
             continue;
 
         // Находим локальный максимум корреляции в окрестности одного символа
@@ -512,8 +516,34 @@ void decode_chunks_from_window(SharedState &state,
             }
         }
 
-        // Оценка CFO по преамбуле этого чанка
-        double dphi = std::arg(best_dsum) / (double)sps;
+        // Шаг 1: Грубая оценка CFO с шагом 1 отсчёт (диапазон до +-500 кГц без заворота)
+        double dphi = 0.0;
+        if (best_i + pat_len <= mf.size())
+        {
+            Complex step1(0.0, 0.0);
+            for (size_t k = (size_t)sps; k < pat_len; k++)
+                step1 += mf[best_i + k] * std::conj(mf[best_i + k - 1]) * (pat[k] * pat[k - 1]);
+            if (std::abs(step1) > 1e-9)
+                dphi = std::arg(step1);
+        }
+
+        // Шаг 2: Уточнение по символьным пикам преамбулы (шаг sps, +-50 кГц вокруг грубой оценки)
+        {
+            Complex sym_fine(0.0, 0.0);
+            size_t base = best_i + (size_t)(sps - 1);
+            Complex prev_c = mf[base] * std::exp(Complex(0.0, -dphi * (double)(sps - 1)));
+            for (size_t m = 1; m < pre_syms; m++)
+            {
+                size_t off = (size_t)(sps - 1) + m * (size_t)sps;
+                Complex cur_c = mf[best_i + off] * std::exp(Complex(0.0, -dphi * (double)off));
+                sym_fine += (cur_c * std::conj(prev_c)) * diff_w[m];
+                prev_c = cur_c;
+            }
+            if (std::abs(sym_fine) > 1e-9)
+                dphi += std::arg(sym_fine) / (double)sps;
+        }
+
+        // Шаг 3: Точное уточнение между двумя копиями Баркера-13 (шаг 13*sps)
         if (copies == 2)
         {
             Complex fine(0.0, 0.0);
@@ -581,7 +611,11 @@ void decode_chunks_from_window(SharedState &state,
             uint16_t rx_crc = (uint16_t)pkt[total_bytes - 2] | ((uint16_t)pkt[total_bytes - 1] << 8);
             uint16_t calc_crc = crc16_ccitt(pkt.data(), total_bytes - 2);
             if (rx_crc != calc_crc)
+            {
+                if (dt == 0)
+                    state.rx_crc_errors++;
                 continue;
+            }
 
             on_valid_chunk_received(state, (PacketType)ptype, transfer_id, chunk_idx, total_chunks,
                                     pkt.data() + 7, chunk_len);
@@ -795,12 +829,12 @@ void run_barker_cfo_sync(SharedState &state,
     bool found_preamble = false;
     std::vector<double> pat;
 
-    if (N >= pat_len && state.rx_sym_buf.size() <= 100)
+    if (N >= pat_len)
     {
         pat = build_barker_pattern(sps, copies);
         double score = 0.0;
         pre_idx = find_barker_preamble(filt, pat, sps, score);
-        found_preamble = (score > 0.75 && pre_idx + pat_len <= N);
+        found_preamble = (score > 0.45 && pre_idx + pat_len <= N);
     }
 
     if (should_sync && found_preamble)
@@ -1306,10 +1340,11 @@ void process_symbol_sync(SharedState &state,
     if (num_samples == 0 || sps < 2)
         return;
 
-    // 1. Входной комплексный буфер + оценка пика
+    // 1. Входной комплексный буфер + оценка пика + удаление аппаратной постоянной составляющей (Zero-IF DC offset)
     std::vector<Complex> rx(num_samples);
     int local_peak = 0;
     Complex rot(0.0, 0.0);
+    Complex dc_acc(0.0, 0.0);
 
     for (size_t i = 0; i < num_samples; i++)
     {
@@ -1318,6 +1353,13 @@ void process_symbol_sync(SharedState &state,
         if (std::abs((int)vi) > local_peak) local_peak = std::abs((int)vi);
         if (std::abs((int)vq) > local_peak) local_peak = std::abs((int)vq);
         rx[i] = Complex((double)vi, (double)vq);
+        dc_acc += rx[i];
+    }
+
+    Complex dc_mean = dc_acc / (double)num_samples;
+    for (size_t i = 0; i < num_samples; i++)
+    {
+        rx[i] -= dc_mean;
         if (i > 0)
             rot += rx[i] * std::conj(rx[i - 1]);
     }

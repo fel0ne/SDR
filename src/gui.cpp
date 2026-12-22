@@ -762,7 +762,8 @@ void render_gui_frame(GuiContext &ctx, SharedState &state)
     ImGui::Separator();
     ImGui::Spacing();
     ImGui::TextColored(ImVec4(0.0f, 0.82f, 0.95f, 1.0f), "ПРИНЯТЫЕ ДАННЫЕ (END2END)");
-    ImGui::Text("Принято пакетов: %d", state.rx_packet_count.load());
+    ImGui::Text("Принято пакетов: %d  |  Ошибок CRC: %d",
+                state.rx_packet_count.load(), state.rx_crc_errors.load());
 
     int c_done  = state.rx_chunks_done.load();
     int c_total = state.rx_chunks_total.load();

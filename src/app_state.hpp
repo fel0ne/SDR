@@ -124,6 +124,7 @@ struct SharedState {
 
     std::atomic<int> rx_chunks_done{0};
     std::atomic<int> rx_chunks_total{0};
+    std::atomic<int> rx_crc_errors{0};
 
     std::mutex rx_data_mutex;
     std::string rx_decoded_text;

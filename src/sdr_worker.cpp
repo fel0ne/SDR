@@ -217,7 +217,10 @@ void run_pluto_session(SharedState &state)
     std::vector<std::vector<int16_t>> tx_chunks;
     size_t chunk_cursor = 0;
     int cur_sps = state.sps.load();
-    size_t max_chunk_samples = std::min<size_t>((tx_mtu > 16) ? (tx_mtu - 6) : 1880, 1880);
+    size_t guard_samples = std::min<size_t>(320, tx_mtu / 5);
+    size_t max_chunk_samples = (tx_mtu > guard_samples + 64)
+                                   ? std::min<size_t>(tx_mtu - 6 - guard_samples, 3600)
+                                   : 1600;
 
     int peak = 0;
     Complex rot(0.0, 0.0);
@@ -281,20 +284,28 @@ void run_pluto_session(SharedState &state)
             rot = Complex(0.0, 0.0);
         }
 
-        long long tx_time = timeNs + (4 * 1000 * 1000);
-        fill_tx_buffer(state, tx_buff, tx_mtu, tx_time, tx_chunks, chunk_cursor);
+        // Если rx_mtu больше tx_mtu (например 32768 против 4096 в режиме IIO),
+        // отправляем столько TX-буферов, сколько помещается во время принятого RX-блока, без простоев передатчика
+        size_t tx_blocks = (tx_mtu > 0 && (size_t)sr > tx_mtu) ? ((size_t)sr / tx_mtu) : 1;
+        long long block_ns = (long long)((double)tx_mtu / SAMPLE_RATE * 1e9);
 
-        if (sent_file)
+        for (size_t tb = 0; tb < tx_blocks; tb++)
         {
-            size_t cnt = 0;
-            for (size_t i = 12; i < 2 * tx_mtu; i++)
-                sent_buff[cnt++] = tx_buff[i] / 16;
-            std::fwrite(sent_buff.data(), sizeof(int16_t), cnt, sent_file);
-        }
+            long long tx_time = timeNs + (4 * 1000 * 1000) + (long long)tb * block_ns;
+            fill_tx_buffer(state, tx_buff, tx_mtu, tx_time, tx_chunks, chunk_cursor);
 
-        void *tx_buffs[] = {tx_buff.data()};
-        flags = SOAPY_SDR_HAS_TIME;
-        SoapySDRDevice_writeStream(sdr, txStream, (const void *const *)tx_buffs, tx_mtu, &flags, tx_time, timeoutUs);
+            if (sent_file)
+            {
+                size_t cnt = 0;
+                for (size_t i = 12; i < 2 * tx_mtu; i++)
+                    sent_buff[cnt++] = tx_buff[i] / 16;
+                std::fwrite(sent_buff.data(), sizeof(int16_t), cnt, sent_file);
+            }
+
+            void *tx_buffs[] = {tx_buff.data()};
+            flags = SOAPY_SDR_HAS_TIME;
+            SoapySDRDevice_writeStream(sdr, txStream, (const void *const *)tx_buffs, tx_mtu, &flags, tx_time, timeoutUs);
+        }
     }
 
     if (sent_file) std::fclose(sent_file);
