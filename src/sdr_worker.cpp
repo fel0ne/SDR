@@ -278,7 +278,7 @@ void run_pluto_session(SharedState &state)
 
         estimate_peak_and_cfo(rx_buffer.data(), (size_t)sr, peak, rot);
 
-        process_symbol_sync(state, rx_buffer.data(), (size_t)sr, cur_sps, false);
+        process_symbol_sync(state, rx_buffer.data(), (size_t)sr, cur_sps, false, (buffers_read % 4 == 0));
 
         if (buffers_read % 50 == 0)
         {

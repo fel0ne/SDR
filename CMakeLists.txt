@@ -30,7 +30,6 @@ add_executable(main
     src/gui.cpp
 
     third_party/imgui/imgui.cpp
-    third_party/imgui/imgui_demo.cpp
     third_party/imgui/imgui_draw.cpp
     third_party/imgui/imgui_tables.cpp
     third_party/imgui/imgui_widgets.cpp
@@ -40,8 +39,9 @@ add_executable(main
 
     third_party/implot/implot.cpp
     third_party/implot/implot_items.cpp
-    third_party/implot/implot_demo.cpp
 )
+
+set_source_files_properties(src/dsp.cpp src/sdr_worker.cpp PROPERTIES COMPILE_OPTIONS "-O2")
 
 
 find_package(OpenGL REQUIRED)

@@ -1088,7 +1088,8 @@ void process_symbol_sync(SharedState &state,
                          const int16_t *rx_buffer,
                          size_t num_samples,
                          int sps,
-                         bool replace_constellation)
+                         bool replace_constellation,
+                         bool update_plots)
 {
     if (num_samples == 0 || sps < 2)
         return;
@@ -1182,7 +1183,10 @@ void process_symbol_sync(SharedState &state,
 
     decode_rx_packets(state, decimated_syms, state.use_qpsk.load());
 
-    update_constellation_and_plots(state, filt_i, filt_q, phases, s_curve,
-                                   has_cfo_est, cfo_est_hz,
-                                   sps, best_phase, replace_constellation);
+    if (update_plots)
+    {
+        update_constellation_and_plots(state, filt_i, filt_q, phases, s_curve,
+                                       has_cfo_est, cfo_est_hz,
+                                       sps, best_phase, replace_constellation);
+    }
 }

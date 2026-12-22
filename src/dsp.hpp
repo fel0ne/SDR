@@ -51,4 +51,5 @@ void process_symbol_sync(SharedState &state,
                          const int16_t *rx_buffer,
                          size_t num_samples,
                          int sps,
-                         bool replace_constellation = false);
+                         bool replace_constellation = false,
+                         bool update_plots = true);
