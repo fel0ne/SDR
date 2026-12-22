@@ -8,6 +8,14 @@
 #include <filesystem>
 #include <fstream>
 
+#ifdef HAS_LIBPNG
+#include <png.h>
+#endif
+
+#ifdef HAS_LIBJPEG
+#include <jpeglib.h>
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -107,6 +115,135 @@ void demodulate_symbols(const std::vector<Complex> &syms,
     }
 }
 
+std::string expand_user_path(const std::string &p)
+{
+    if (!p.empty() && p[0] == '~' && (p.size() == 1 || p[1] == '/'))
+    {
+        const char *home = std::getenv("HOME");
+        if (home)
+            return std::string(home) + p.substr(1);
+    }
+    return p;
+}
+
+bool decode_image_rgba(const std::vector<uint8_t> &bytes,
+                       std::vector<uint8_t> &rgba_out,
+                       int &w_out,
+                       int &h_out)
+{
+    rgba_out.clear();
+    w_out = 0;
+    h_out = 0;
+
+#ifdef HAS_LIBPNG
+    if (bytes.size() >= 8 && png_sig_cmp(bytes.data(), 0, 8) == 0)
+    {
+        png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+        if (!png_ptr)
+            return false;
+        png_infop info_ptr = png_create_info_struct(png_ptr);
+        if (!info_ptr)
+        {
+            png_destroy_read_struct(&png_ptr, nullptr, nullptr);
+            return false;
+        }
+        if (setjmp(png_jmpbuf(png_ptr)))
+        {
+            png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+            return false;
+        }
+
+        struct MemReader {
+            const uint8_t *data;
+            size_t size;
+            size_t offset;
+        } reader{bytes.data(), bytes.size(), 0};
+
+        png_set_read_fn(png_ptr, &reader, [](png_structp p, png_bytep out, size_t len) {
+            auto *r = static_cast<MemReader *>(png_get_io_ptr(p));
+            if (r->offset + len > r->size)
+                png_error(p, "EOF");
+            std::memcpy(out, r->data + r->offset, len);
+            r->offset += len;
+        });
+
+        png_read_info(png_ptr, info_ptr);
+        png_uint_32 w = png_get_image_width(png_ptr, info_ptr);
+        png_uint_32 h = png_get_image_height(png_ptr, info_ptr);
+        png_byte color_type = png_get_color_type(png_ptr, info_ptr);
+        png_byte bit_depth = png_get_bit_depth(png_ptr, info_ptr);
+
+        if (bit_depth == 16)
+            png_set_strip_16(png_ptr);
+        if (color_type == PNG_COLOR_TYPE_PALETTE)
+            png_set_palette_to_rgb(png_ptr);
+        if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8)
+            png_set_expand_gray_1_2_4_to_8(png_ptr);
+        if (png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS))
+            png_set_tRNS_to_alpha(png_ptr);
+        if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_PALETTE)
+            png_set_filler(png_ptr, 0xFF, PNG_FILLER_AFTER);
+        if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
+            png_set_gray_to_rgb(png_ptr);
+
+        png_read_update_info(png_ptr, info_ptr);
+        rgba_out.resize((size_t)w * (size_t)h * 4);
+        std::vector<png_bytep> rows(h);
+        for (png_uint_32 y = 0; y < h; y++)
+            rows[y] = rgba_out.data() + (size_t)y * (size_t)w * 4;
+
+        png_read_image(png_ptr, rows.data());
+        png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+        w_out = (int)w;
+        h_out = (int)h;
+        return (w > 0 && h > 0);
+    }
+#endif
+
+#ifdef HAS_LIBJPEG
+    if (bytes.size() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+    {
+        struct jpeg_decompress_struct cinfo;
+        struct jpeg_error_mgr jerr;
+        cinfo.err = jpeg_std_error(&jerr);
+        jpeg_create_decompress(&cinfo);
+        jpeg_mem_src(&cinfo, bytes.data(), (unsigned long)bytes.size());
+        if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK)
+        {
+            jpeg_destroy_decompress(&cinfo);
+            return false;
+        }
+        cinfo.out_color_space = JCS_RGB;
+        jpeg_start_decompress(&cinfo);
+        int w = (int)cinfo.output_width;
+        int h = (int)cinfo.output_height;
+        rgba_out.resize((size_t)w * (size_t)h * 4);
+        std::vector<uint8_t> row((size_t)w * 3);
+        while (cinfo.output_scanline < cinfo.output_height)
+        {
+            uint8_t *rp = row.data();
+            int y = (int)cinfo.output_scanline;
+            jpeg_read_scanlines(&cinfo, &rp, 1);
+            for (int x = 0; x < w; x++)
+            {
+                size_t dst = ((size_t)y * (size_t)w + (size_t)x) * 4;
+                rgba_out[dst + 0] = row[(size_t)x * 3 + 0];
+                rgba_out[dst + 1] = row[(size_t)x * 3 + 1];
+                rgba_out[dst + 2] = row[(size_t)x * 3 + 2];
+                rgba_out[dst + 3] = 255;
+            }
+        }
+        jpeg_finish_decompress(&cinfo);
+        jpeg_destroy_decompress(&cinfo);
+        w_out = w;
+        h_out = h;
+        return (w > 0 && h > 0);
+    }
+#endif
+
+    return false;
+}
+
 void save_received_file(SharedState &state,
                         PacketType type,
                         const std::string &name,
@@ -130,9 +267,40 @@ void save_received_file(SharedState &state,
     {
         ofs.write(reinterpret_cast<const char *>(payload.data()), (std::streamsize)payload.size());
         ofs.close();
+
+        std::vector<uint8_t> rgba;
+        int img_w = 0, img_h = 0;
+        bool is_img = decode_image_rgba(payload, rgba, img_w, img_h);
+
+        std::string preview;
+        if (!is_img && !payload.empty())
+        {
+            size_t n = std::min<size_t>(payload.size(), 400);
+            bool printable = true;
+            for (size_t i = 0; i < n; i++)
+            {
+                uint8_t c = payload[i];
+                if (c < 9 || (c > 13 && c < 32))
+                {
+                    printable = false;
+                    break;
+                }
+            }
+            if (printable)
+                preview.assign(payload.begin(), payload.begin() + n);
+        }
+
         std::lock_guard<std::mutex> lock(state.rx_data_mutex);
         state.rx_decoded_file_info = (type == PacketType::Image ? "[Изображение] " : "[Файл] ") +
                                      out_path.string() + " (" + std::to_string(payload.size()) + " байт)";
+        state.rx_decoded_file_preview = std::move(preview);
+        if (is_img)
+        {
+            state.rx_image_rgba = std::move(rgba);
+            state.rx_image_w = img_w;
+            state.rx_image_h = img_h;
+            state.rx_image_gen++;
+        }
     }
 }
 
@@ -866,14 +1034,15 @@ std::vector<int16_t> build_tx_from_file(PacketType type,
                                         int preamble_mode,
                                         size_t &msg_len_out)
 {
-    std::ifstream ifs(file_path, std::ios::binary);
+    std::string expanded = expand_user_path(file_path);
+    std::ifstream ifs(expanded, std::ios::binary);
     if (!ifs)
     {
         msg_len_out = 0;
         return std::vector<int16_t>(2 * sps, 0);
     }
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    return build_tx_packet(type, file_path, data, use_qpsk, sps, gap_symbols, amplitude, preamble_mode, msg_len_out);
+    return build_tx_packet(type, expanded, data, use_qpsk, sps, gap_symbols, amplitude, preamble_mode, msg_len_out);
 }
 
 std::vector<int16_t> build_tx_signal(const std::string &msg,

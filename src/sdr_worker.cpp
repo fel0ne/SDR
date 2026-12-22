@@ -256,6 +256,10 @@ void run_pluto_session(SharedState &state)
                 PacketType pt = (ptype == 2) ? PacketType::Image : PacketType::File;
                 tx_signal = build_tx_from_file(pt, file_copy, state.use_qpsk.load(), cur_sps, cur_gap,
                                                state.amplitude.load(), state.preamble_mode.load(), msg_len);
+                if (msg_len == 0)
+                    set_status(state, "Ошибка чтения файла для TX: " + file_copy);
+                else
+                    set_status(state, "TX файл загружен: " + file_copy + " (" + std::to_string(msg_len) + " сэмплов)");
             }
             sig_pos = 0;
         }
@@ -274,8 +278,7 @@ void run_pluto_session(SharedState &state)
 
         estimate_peak_and_cfo(rx_buffer.data(), (size_t)sr, peak, rot);
 
-        if (buffers_read % 2 == 0)
-            process_symbol_sync(state, rx_buffer.data(), (size_t)sr, cur_sps, false);
+        process_symbol_sync(state, rx_buffer.data(), (size_t)sr, cur_sps, false);
 
         if (buffers_read % 50 == 0)
         {

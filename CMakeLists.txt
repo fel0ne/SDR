@@ -45,6 +45,8 @@ add_executable(main
 
 
 find_package(OpenGL REQUIRED)
+find_package(PNG QUIET)
+find_package(JPEG QUIET)
 
 # Линкуем библиотеки к исполняемому файлу
 target_link_libraries(main PRIVATE 
@@ -54,3 +56,15 @@ target_link_libraries(main PRIVATE
     m 
     ${CMAKE_DL_LIBS}
 )
+
+if(PNG_FOUND)
+    target_compile_definitions(main PRIVATE HAS_LIBPNG=1)
+    target_include_directories(main PRIVATE ${PNG_INCLUDE_DIRS})
+    target_link_libraries(main PRIVATE ${PNG_LIBRARIES})
+endif()
+
+if(JPEG_FOUND)
+    target_compile_definitions(main PRIVATE HAS_LIBJPEG=1)
+    target_include_directories(main PRIVATE ${JPEG_INCLUDE_DIRS})
+    target_link_libraries(main PRIVATE ${JPEG_LIBRARIES})
+endif()

@@ -116,6 +116,11 @@ struct SharedState {
     std::mutex rx_data_mutex;
     std::string rx_decoded_text;
     std::string rx_decoded_file_info;
+    std::string rx_decoded_file_preview;
+    std::vector<uint8_t> rx_image_rgba;
+    int rx_image_w = 0;
+    int rx_image_h = 0;
+    uint64_t rx_image_gen = 0;
     std::atomic<int> rx_packet_count{0};
 
     std::mutex status_mutex;
