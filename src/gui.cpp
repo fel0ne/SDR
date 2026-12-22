@@ -763,6 +763,16 @@ void render_gui_frame(GuiContext &ctx, SharedState &state)
     ImGui::Spacing();
     ImGui::TextColored(ImVec4(0.0f, 0.82f, 0.95f, 1.0f), "ПРИНЯТЫЕ ДАННЫЕ (END2END)");
     ImGui::Text("Принято пакетов: %d", state.rx_packet_count.load());
+
+    int c_done  = state.rx_chunks_done.load();
+    int c_total = state.rx_chunks_total.load();
+    if (c_total > 1)
+    {
+        float frac = (float)c_done / (float)c_total;
+        char prog_buf[64];
+        std::snprintf(prog_buf, sizeof(prog_buf), "Чанки: %d / %d (%.0f%%)", c_done, c_total, frac * 100.0f);
+        ImGui::ProgressBar(frac, ImVec2(-1, 0), prog_buf);
+    }
     {
         std::lock_guard<std::mutex> lock(state.rx_data_mutex);
         if (!state.rx_decoded_text.empty())

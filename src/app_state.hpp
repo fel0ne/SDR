@@ -109,10 +109,22 @@ struct SharedState {
     std::atomic<double> barker_cfo_hz{0.0};
     std::atomic<double> costas_cfo_hz{0.0};
 
-    // Буфер символов и результаты End2end-декодирования
+    // Буфер символов и результаты End2end-декодирования (почанковая сборка)
     size_t rx_sample_pos = 0;
     std::vector<Complex> rx_mf_tail;
     std::vector<Complex> rx_sym_buf;
+    std::vector<Complex> rx_prev_window;
+
+    uint8_t  rx_active_transfer_id = 0;
+    uint8_t  rx_active_type = 0;
+    bool     rx_has_active_transfer = false;
+    bool     rx_transfer_complete = false;
+    std::vector<std::vector<uint8_t>> rx_chunk_slots;
+    std::vector<uint8_t> rx_chunk_got;
+
+    std::atomic<int> rx_chunks_done{0};
+    std::atomic<int> rx_chunks_total{0};
+
     std::mutex rx_data_mutex;
     std::string rx_decoded_text;
     std::string rx_decoded_file_info;
