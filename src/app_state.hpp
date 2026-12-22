@@ -37,7 +37,12 @@ struct SharedState {
     std::string device_uri = "ip:192.168.2.1";
     std::string mode_tag   = "tx";
     std::string tx_message = TX_MODE_MSG;
+    std::string tx_file_path;
+    std::string rx_output_dir = "received";
     std::string pcm_path   = "../recorded_data/QPSK/rx_recv.pcm";
+
+    // Тип передаваемых данных (End2end): 0 = Текст, 1 = Файл, 2 = Изображение
+    std::atomic<int> tx_payload_type{0};
 
     // Параметры модуляции и TX DSP
     std::atomic<int>  use_qpsk{0};       // 0 = BPSK, 1 = QPSK
@@ -55,8 +60,8 @@ struct SharedState {
 
     // Параметры петли Костаса (2-й порядок)
     std::atomic<bool>  costas_enabled{true};
-    std::atomic<float> costas_alpha{0.08f};
-    std::atomic<float> costas_beta{0.002f};
+    std::atomic<float> costas_alpha{0.06f};
+    std::atomic<float> costas_beta{0.0003f};
     double costas_phase = 0.0;
     double costas_freq  = 0.0;
 
@@ -103,6 +108,15 @@ struct SharedState {
     std::atomic<double> cfo_khz{0.0};
     std::atomic<double> barker_cfo_hz{0.0};
     std::atomic<double> costas_cfo_hz{0.0};
+
+    // Буфер символов и результаты End2end-декодирования
+    size_t rx_sample_pos = 0;
+    std::vector<Complex> rx_mf_tail;
+    std::vector<Complex> rx_sym_buf;
+    std::mutex rx_data_mutex;
+    std::string rx_decoded_text;
+    std::string rx_decoded_file_info;
+    std::atomic<int> rx_packet_count{0};
 
     std::mutex status_mutex;
     std::string status_text = "Отключено. Выберите PlutoSDR или загрузите .pcm файл";

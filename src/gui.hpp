@@ -12,6 +12,7 @@ struct GuiContext {
 
     char uri_input[128]      = "ip:192.168.2.1";
     char msg_input[256]      = "Hello from TX";
+    char tx_file_input[512]  = "";
     char pcm_path_input[512] = "../recorded_data/QPSK/rx_recv.pcm";
 
     std::vector<double> local_i;

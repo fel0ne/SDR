@@ -7,6 +7,31 @@
 #include <string>
 #include <vector>
 
+enum class PacketType : uint8_t {
+    Text  = 0,
+    File  = 1,
+    Image = 2,
+};
+
+std::vector<int16_t> build_tx_packet(PacketType type,
+                                     const std::string &name,
+                                     const std::vector<uint8_t> &payload,
+                                     int use_qpsk,
+                                     int sps,
+                                     int gap_symbols,
+                                     int amplitude,
+                                     int preamble_mode,
+                                     size_t &msg_len_out);
+
+std::vector<int16_t> build_tx_from_file(PacketType type,
+                                        const std::string &file_path,
+                                        int use_qpsk,
+                                        int sps,
+                                        int gap_symbols,
+                                        int amplitude,
+                                        int preamble_mode,
+                                        size_t &msg_len_out);
+
 std::vector<int16_t> build_tx_signal(const std::string &msg,
                                      int use_qpsk,
                                      int sps,
@@ -14,6 +39,8 @@ std::vector<int16_t> build_tx_signal(const std::string &msg,
                                      int amplitude,
                                      int preamble_mode,
                                      size_t &msg_len_out);
+
+void reset_rx_decoder(SharedState &state);
 
 void estimate_peak_and_cfo(const int16_t *iq,
                            size_t num_samples,

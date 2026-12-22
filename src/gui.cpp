@@ -202,13 +202,47 @@ void render_pluto_controls(SharedState &state, GuiContext &ctx, float left_width
     }
 
     ImGui::Spacing();
-    ImGui::Text("Сообщение для передачи:");
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::InputText("##txmsg", ctx.msg_input, sizeof(ctx.msg_input)))
+    int p_type = state.tx_payload_type.load();
+    if (ImGui::RadioButton("Текст", &p_type, 0))
     {
-        std::lock_guard<std::mutex> lock(state.cfg_mutex);
-        state.tx_message = ctx.msg_input;
+        state.tx_payload_type = 0;
         state.rebuild_tx = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Файл", &p_type, 1))
+    {
+        state.tx_payload_type = 1;
+        state.rebuild_tx = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Изображение", &p_type, 2))
+    {
+        state.tx_payload_type = 2;
+        state.rebuild_tx = true;
+    }
+
+    if (p_type == 0)
+    {
+        ImGui::Text("Сообщение для передачи:");
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::InputText("##txmsg", ctx.msg_input, sizeof(ctx.msg_input)))
+        {
+            std::lock_guard<std::mutex> lock(state.cfg_mutex);
+            state.tx_message = ctx.msg_input;
+            state.rebuild_tx = true;
+        }
+    }
+    else
+    {
+        ImGui::Text(p_type == 2 ? "Путь к изображению:" : "Путь к файлу:");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputText("##txfile", ctx.tx_file_input, sizeof(ctx.tx_file_input));
+        if (ImGui::Button("Загрузить и передать", ImVec2(-1, 0)))
+        {
+            std::lock_guard<std::mutex> lock(state.cfg_mutex);
+            state.tx_file_path = ctx.tx_file_input;
+            state.rebuild_tx = true;
+        }
     }
 
     bool tx_en = state.tx_enabled.load();
@@ -722,6 +756,19 @@ void render_gui_frame(GuiContext &ctx, SharedState &state)
     ImGui::Spacing();
 
     render_sync_and_constellation_controls(state);
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+    ImGui::TextColored(ImVec4(0.0f, 0.82f, 0.95f, 1.0f), "ПРИНЯТЫЕ ДАННЫЕ (END2END)");
+    ImGui::Text("Принято пакетов: %d", state.rx_packet_count.load());
+    {
+        std::lock_guard<std::mutex> lock(state.rx_data_mutex);
+        if (!state.rx_decoded_text.empty())
+            ImGui::TextWrapped("Текст: %s", state.rx_decoded_text.c_str());
+        if (!state.rx_decoded_file_info.empty())
+            ImGui::TextWrapped("%s", state.rx_decoded_file_info.c_str());
+    }
     ImGui::EndChild();
 
     ImGui::SameLine();

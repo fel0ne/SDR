@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -14,14 +16,268 @@ namespace {
 
 constexpr std::array<int, 13> BARKER13 = {1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1};
 
-size_t message_to_bits(const char *msg, std::vector<int> &bits)
+uint16_t crc16_ccitt(const uint8_t *data, size_t len)
 {
-    size_t len = strlen(msg);
-    bits.resize(len * 8);
-    for (size_t c = 0; c < len; c++)
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < len; i++)
+    {
+        crc ^= (uint16_t)data[i] << 8;
+        for (int b = 0; b < 8; b++)
+            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+    }
+    return crc;
+}
+
+void bytes_to_bits(const std::vector<uint8_t> &bytes, std::vector<int> &bits)
+{
+    bits.resize(bytes.size() * 8);
+    for (size_t c = 0; c < bytes.size(); c++)
         for (int b = 7; b >= 0; b--)
-            bits[c * 8 + (7 - b)] = ((unsigned char)msg[c] >> b) & 1;
-    return len * 8;
+            bits[c * 8 + (7 - b)] = (bytes[c] >> b) & 1;
+}
+
+std::vector<uint8_t> bits_to_bytes(const std::vector<int> &bits, size_t num_bytes)
+{
+    std::vector<uint8_t> out(num_bytes, 0);
+    for (size_t c = 0; c < num_bytes; c++)
+    {
+        uint8_t val = 0;
+        for (int b = 0; b < 8; b++)
+        {
+            size_t idx = c * 8 + (size_t)b;
+            val = (uint8_t)((val << 1) | ((idx < bits.size() && bits[idx]) ? 1 : 0));
+        }
+        out[c] = val;
+    }
+    return out;
+}
+
+std::vector<uint8_t> build_frame_bytes(PacketType type,
+                                       const std::string &name,
+                                       const std::vector<uint8_t> &payload)
+{
+    std::string base_name = name.empty() ? "" : std::filesystem::path(name).filename().string();
+    if (base_name.size() > 255)
+        base_name.resize(255);
+
+    uint32_t plen = (uint32_t)payload.size();
+    std::vector<uint8_t> frame;
+    frame.reserve(8 + base_name.size() + payload.size() + 2);
+
+    frame.push_back('S');
+    frame.push_back('D');
+    frame.push_back((uint8_t)type);
+    frame.push_back((uint8_t)base_name.size());
+    frame.insert(frame.end(), base_name.begin(), base_name.end());
+
+    frame.push_back((uint8_t)(plen & 0xFF));
+    frame.push_back((uint8_t)((plen >> 8) & 0xFF));
+    frame.push_back((uint8_t)((plen >> 16) & 0xFF));
+    frame.push_back((uint8_t)((plen >> 24) & 0xFF));
+
+    frame.insert(frame.end(), payload.begin(), payload.end());
+
+    uint16_t crc = crc16_ccitt(frame.data(), frame.size());
+    frame.push_back((uint8_t)(crc & 0xFF));
+    frame.push_back((uint8_t)((crc >> 8) & 0xFF));
+    return frame;
+}
+
+void demodulate_symbols(const std::vector<Complex> &syms,
+                        size_t start,
+                        size_t count,
+                        Complex phase_fix,
+                        int use_qpsk,
+                        std::vector<int> &bits_out)
+{
+    bits_out.clear();
+    bits_out.reserve(count * (use_qpsk ? 2 : 1));
+    for (size_t i = 0; i < count; i++)
+    {
+        Complex s = syms[start + i] * phase_fix;
+        if (use_qpsk)
+        {
+            bits_out.push_back(s.real() >= 0.0 ? 1 : 0);
+            bits_out.push_back(s.imag() >= 0.0 ? 1 : 0);
+        }
+        else
+        {
+            bits_out.push_back(s.real() >= 0.0 ? 1 : 0);
+        }
+    }
+}
+
+void save_received_file(SharedState &state,
+                        PacketType type,
+                        const std::string &name,
+                        const std::vector<uint8_t> &payload)
+{
+    std::string out_dir;
+    {
+        std::lock_guard<std::mutex> lock(state.cfg_mutex);
+        out_dir = state.rx_output_dir.empty() ? "received" : state.rx_output_dir;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+
+    std::string clean_name = name.empty() ? (type == PacketType::Image ? "rx_image.bin" : "rx_file.bin")
+                                          : std::filesystem::path(name).filename().string();
+    std::filesystem::path out_path = std::filesystem::path(out_dir) / clean_name;
+
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    if (ofs)
+    {
+        ofs.write(reinterpret_cast<const char *>(payload.data()), (std::streamsize)payload.size());
+        ofs.close();
+        std::lock_guard<std::mutex> lock(state.rx_data_mutex);
+        state.rx_decoded_file_info = (type == PacketType::Image ? "[Изображение] " : "[Файл] ") +
+                                     out_path.string() + " (" + std::to_string(payload.size()) + " байт)";
+    }
+}
+
+void decode_rx_packets(SharedState &state,
+                       const std::vector<Complex> &new_syms,
+                       int use_qpsk)
+{
+    if (new_syms.empty())
+        return;
+
+    state.rx_sym_buf.insert(state.rx_sym_buf.end(), new_syms.begin(), new_syms.end());
+    if (state.rx_sym_buf.size() > 10000000)
+    {
+        size_t excess = state.rx_sym_buf.size() - 10000000;
+        state.rx_sym_buf.erase(state.rx_sym_buf.begin(), state.rx_sym_buf.begin() + excess);
+    }
+
+    int copies = (state.preamble_mode.load() == 0) ? 2 : 1;
+    size_t pre_syms = BARKER13.size() * (size_t)copies;
+    const size_t min_header_bytes = 8;
+    const size_t syms_per_byte = use_qpsk ? 4 : 8;
+
+    size_t pos = 0;
+    while (pos + pre_syms + min_header_bytes * syms_per_byte <= state.rx_sym_buf.size())
+    {
+        Complex corr(0.0, 0.0);
+        double energy = 0.0;
+        for (size_t k = 0; k < pre_syms; k++)
+        {
+            double b = (double)BARKER13[k % BARKER13.size()];
+            Complex s = state.rx_sym_buf[pos + k];
+            corr += s * b;
+            energy += std::norm(s);
+        }
+
+        double denom = std::sqrt(energy * (double)pre_syms) + 1e-9;
+        double score = std::abs(corr) / denom;
+        if (score < 0.72)
+        {
+            pos++;
+            continue;
+        }
+
+        // Разрешаем неоднозначность фазы (0/180° для BPSK, 0/90/180/270° для QPSK)
+        Complex phase_fix(1.0, 0.0);
+        if (use_qpsk)
+        {
+            const Complex candidates[4] = {
+                Complex(1.0, 0.0), Complex(0.0, -1.0), Complex(-1.0, 0.0), Complex(0.0, 1.0)
+            };
+            double best_re = -1e18;
+            for (const auto &c : candidates)
+            {
+                double r = (corr * c).real();
+                if (r > best_re)
+                {
+                    best_re = r;
+                    phase_fix = c;
+                }
+            }
+        }
+        else
+        {
+            if (corr.real() < 0.0)
+                phase_fix = Complex(-1.0, 0.0);
+        }
+
+        size_t data_start = pos + pre_syms;
+        std::vector<int> hdr_bits;
+        demodulate_symbols(state.rx_sym_buf, data_start, min_header_bytes * syms_per_byte,
+                           phase_fix, use_qpsk, hdr_bits);
+        std::vector<uint8_t> hdr_prefix = bits_to_bytes(hdr_bits, 4);
+
+        if (hdr_prefix[0] != 'S' || hdr_prefix[1] != 'D' || hdr_prefix[2] > 2)
+        {
+            pos++;
+            continue;
+        }
+
+        PacketType ptype = (PacketType)hdr_prefix[2];
+        size_t name_len = hdr_prefix[3];
+        size_t hdr_total_bytes = 8 + name_len;
+
+        if (data_start + hdr_total_bytes * syms_per_byte > state.rx_sym_buf.size())
+            break; // Ждём следующий буфер
+
+        std::vector<int> full_hdr_bits;
+        demodulate_symbols(state.rx_sym_buf, data_start, hdr_total_bytes * syms_per_byte,
+                           phase_fix, use_qpsk, full_hdr_bits);
+        std::vector<uint8_t> full_hdr = bits_to_bytes(full_hdr_bits, hdr_total_bytes);
+
+        size_t len_off = 4 + name_len;
+        uint32_t payload_len = (uint32_t)full_hdr[len_off] |
+                               ((uint32_t)full_hdr[len_off + 1] << 8) |
+                               ((uint32_t)full_hdr[len_off + 2] << 16) |
+                               ((uint32_t)full_hdr[len_off + 3] << 24);
+
+        if (payload_len > 1024u * 1024u)
+        {
+            pos++;
+            continue;
+        }
+
+        size_t total_bytes = hdr_total_bytes + (size_t)payload_len + 2;
+        size_t total_syms = total_bytes * syms_per_byte;
+        if (data_start + total_syms > state.rx_sym_buf.size())
+            break; // Пакет продолжается в следующем буфере
+
+        std::vector<int> pkt_bits;
+        demodulate_symbols(state.rx_sym_buf, data_start, total_syms, phase_fix, use_qpsk, pkt_bits);
+        std::vector<uint8_t> pkt_bytes = bits_to_bytes(pkt_bits, total_bytes);
+
+        uint16_t rx_crc = (uint16_t)pkt_bytes[total_bytes - 2] |
+                          ((uint16_t)pkt_bytes[total_bytes - 1] << 8);
+        uint16_t calc_crc = crc16_ccitt(pkt_bytes.data(), total_bytes - 2);
+
+        if (rx_crc != calc_crc)
+        {
+            pos++;
+            continue;
+        }
+
+        std::string pkt_name(pkt_bytes.begin() + 4, pkt_bytes.begin() + 4 + name_len);
+        std::vector<uint8_t> payload(pkt_bytes.begin() + hdr_total_bytes,
+                                     pkt_bytes.begin() + hdr_total_bytes + payload_len);
+
+        state.rx_packet_count++;
+        if (ptype == PacketType::Text)
+        {
+            std::lock_guard<std::mutex> lock(state.rx_data_mutex);
+            state.rx_decoded_text.assign(payload.begin(), payload.end());
+        }
+        else
+        {
+            save_received_file(state, ptype, pkt_name, payload);
+        }
+
+        pos = data_start + total_syms;
+    }
+
+    if (pos > 0)
+    {
+        state.rx_sym_buf.erase(state.rx_sym_buf.begin(),
+                               state.rx_sym_buf.begin() + std::min(pos, state.rx_sym_buf.size()));
+    }
 }
 
 void append_barker_preamble(std::vector<Complex> &symbols, int copies)
@@ -67,26 +323,47 @@ void convolve(const std::vector<Complex> &x, const std::vector<double> &h, std::
     for (size_t n = 0; n < len_y; n++)
     {
         Complex acc(0.0, 0.0);
-        for (size_t k = 0; k < len_x; k++)
-        {
-            if (n >= k && n - k < len_h)
-                acc += x[k] * h[n - k];
-        }
+        size_t k_start = (n >= len_h) ? (n - len_h + 1) : 0;
+        size_t k_end   = std::min(n, len_x - 1);
+        for (size_t k = k_start; k <= k_end; k++)
+            acc += x[k] * h[n - k];
         y[n] = acc;
     }
 }
 
-std::vector<Complex> apply_matched_filter(const std::vector<Complex> &rx, int sps)
+std::vector<Complex> apply_matched_filter(const std::vector<Complex> &rx, int sps, std::vector<Complex> *tail = nullptr)
 {
     size_t n_samples = rx.size();
     std::vector<Complex> filt(n_samples, Complex(0.0, 0.0));
     Complex acc(0.0, 0.0);
+    size_t tail_len = (tail && tail->size() == (size_t)(sps - 1)) ? tail->size() : 0;
+    if (tail_len > 0)
+    {
+        for (const auto &v : *tail)
+            acc += v;
+    }
+
     for (size_t n = 0; n < n_samples; n++)
     {
         acc += rx[n];
         if (n >= (size_t)sps)
             acc -= rx[n - sps];
+        else if (tail_len > 0 && n + tail_len >= (size_t)(sps - 1))
+        {
+            // Вычитаем самый старый отсчёт из хвоста предыдущего блока
+            size_t tail_idx = n;
+            if (n > 0 && tail_idx - 1 < tail_len)
+                acc -= (*tail)[tail_idx - 1];
+        }
         filt[n] = acc / (double)sps;
+    }
+
+    if (tail)
+    {
+        size_t keep = (size_t)std::max(0, sps - 1);
+        tail->clear();
+        if (keep > 0 && n_samples >= keep)
+            tail->assign(rx.end() - keep, rx.end());
     }
     return filt;
 }
@@ -201,12 +478,12 @@ void run_barker_cfo_sync(SharedState &state,
     bool found_preamble = false;
     std::vector<double> pat;
 
-    if (N >= pat_len)
+    if (N >= pat_len && state.rx_sym_buf.size() <= 100)
     {
         pat = build_barker_pattern(sps, copies);
         double score = 0.0;
         pre_idx = find_barker_preamble(filt, pat, sps, score);
-        found_preamble = (score > 0.20 && pre_idx + pat_len <= N);
+        found_preamble = (score > 0.75 && pre_idx + pat_len <= N);
     }
 
     if (should_sync && found_preamble)
@@ -337,6 +614,11 @@ void run_costas_loop(SharedState &state,
     double phase = state.costas_phase;
     double freq  = state.costas_freq;
 
+    double max_pwr = 0.0;
+    for (const auto &s : filt)
+        max_pwr = std::max(max_pwr, std::norm(s));
+    double pwr_thresh = std::max(1e-6, 0.05 * max_pwr);
+
     const double two_pi = 2.0 * M_PI;
     for (size_t i = 0; i < filt.size(); i++)
     {
@@ -346,15 +628,13 @@ void run_costas_loop(SharedState &state,
         double re = sample.real();
         double im = sample.imag();
         double pwr = re * re + im * im;
-        if (pwr < 1e-6)
+        if (pwr < pwr_thresh)
             continue;
 
         double error = 0.0;
         if (use_qpsk)
         {
-            double s_re = (re >= 0.0) ? 1.0 : -1.0;
-            double s_im = (im >= 0.0) ? 1.0 : -1.0;
-            error = (s_re * im - s_im * re) / (std::sqrt(pwr) + 1e-9);
+            error = -(re * im * (re * re - im * im)) / (pwr * pwr + 1e-9);
         }
         else
         {
@@ -522,7 +802,9 @@ void update_constellation_and_plots(SharedState &state,
 
 } // namespace
 
-std::vector<int16_t> build_tx_signal(const std::string &msg,
+std::vector<int16_t> build_tx_packet(PacketType type,
+                                     const std::string &name,
+                                     const std::vector<uint8_t> &payload,
                                      int use_qpsk,
                                      int sps,
                                      int gap_symbols,
@@ -530,14 +812,15 @@ std::vector<int16_t> build_tx_signal(const std::string &msg,
                                      int preamble_mode,
                                      size_t &msg_len_out)
 {
-    if (msg.empty())
+    if (payload.empty() && name.empty())
     {
         msg_len_out = 0;
         return std::vector<int16_t>(2 * sps, 0);
     }
 
+    std::vector<uint8_t> frame = build_frame_bytes(type, name, payload);
     std::vector<int> bits;
-    message_to_bits(msg.c_str(), bits);
+    bytes_to_bits(frame, bits);
 
     std::vector<Complex> symbols;
     int copies = (preamble_mode == 0) ? 2 : 1;
@@ -572,6 +855,44 @@ std::vector<int16_t> build_tx_signal(const std::string &msg,
         signal_out[2 * i + 1] = (int16_t)(amplitude * y[i].imag());
     }
     return signal_out;
+}
+
+std::vector<int16_t> build_tx_from_file(PacketType type,
+                                        const std::string &file_path,
+                                        int use_qpsk,
+                                        int sps,
+                                        int gap_symbols,
+                                        int amplitude,
+                                        int preamble_mode,
+                                        size_t &msg_len_out)
+{
+    std::ifstream ifs(file_path, std::ios::binary);
+    if (!ifs)
+    {
+        msg_len_out = 0;
+        return std::vector<int16_t>(2 * sps, 0);
+    }
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    return build_tx_packet(type, file_path, data, use_qpsk, sps, gap_symbols, amplitude, preamble_mode, msg_len_out);
+}
+
+std::vector<int16_t> build_tx_signal(const std::string &msg,
+                                     int use_qpsk,
+                                     int sps,
+                                     int gap_symbols,
+                                     int amplitude,
+                                     int preamble_mode,
+                                     size_t &msg_len_out)
+{
+    std::vector<uint8_t> payload(msg.begin(), msg.end());
+    return build_tx_packet(PacketType::Text, "", payload, use_qpsk, sps, gap_symbols, amplitude, preamble_mode, msg_len_out);
+}
+
+void reset_rx_decoder(SharedState &state)
+{
+    state.rx_sym_buf.clear();
+    state.rx_mf_tail.clear();
+    state.rx_sample_pos = 0;
 }
 
 void estimate_peak_and_cfo(const int16_t *iq,
@@ -626,8 +947,11 @@ void process_symbol_sync(SharedState &state,
         state.cfo_khz = cfo_rad * SAMPLE_RATE / (2.0 * M_PI) / 1e3;
     }
 
+    if (replace_constellation)
+        reset_rx_decoder(state);
+
     // 2. Согласованный фильтр: скользящее среднее длины sps
-    std::vector<Complex> filt = apply_matched_filter(rx, sps);
+    std::vector<Complex> filt = apply_matched_filter(rx, sps, &state.rx_mf_tail);
 
     // 3. Частотная и фазовая синхронизация по преамбуле Баркера + петля Костаса
     bool has_cfo_est = false;
@@ -666,10 +990,29 @@ void process_symbol_sync(SharedState &state,
     std::vector<double> s_curve;
     compute_gardner_s_curve(filt_i, filt_q, sps, phases, s_curve);
 
-    int num_symbols = (int)(num_samples / sps) - 1;
-    int best_phase = find_best_strobe_phase(state, s_curve, sps, num_symbols);
+    double mean_pwr = 0.0;
+    for (size_t i = 0; i < num_samples; i++)
+        mean_pwr += std::norm(rx[i]);
+    mean_pwr /= (double)num_samples;
 
-    // 5. Прореживание и обновление графиков
+    int num_symbols = (int)(num_samples / sps) - 1;
+    int best_phase = state.strobe_phase.load() % sps;
+    if (local_peak > 50 && mean_pwr > 0.15 * (double)local_peak * (double)local_peak &&
+        state.rx_sym_buf.size() <= 100)
+        best_phase = find_best_strobe_phase(state, s_curve, sps, num_symbols);
+
+    // 5. Прореживание, декодирование End2end-пакетов и обновление графиков
+    std::vector<Complex> decimated_syms;
+    size_t target_phase = (size_t)(best_phase % sps);
+    for (size_t i = 0; i < num_samples; i++)
+    {
+        if (((state.rx_sample_pos + i) % (size_t)sps) == target_phase)
+            decimated_syms.push_back(filt[i]);
+    }
+    state.rx_sample_pos += num_samples;
+
+    decode_rx_packets(state, decimated_syms, state.use_qpsk.load());
+
     update_constellation_and_plots(state, filt_i, filt_q, phases, s_curve,
                                    has_cfo_est, cfo_est_hz,
                                    sps, best_phase, replace_constellation);

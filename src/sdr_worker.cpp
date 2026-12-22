@@ -237,15 +237,26 @@ void run_pluto_session(SharedState &state)
 
         if (state.rebuild_tx.exchange(false))
         {
-            std::string msg_copy;
+            std::string msg_copy, file_copy;
             {
                 std::lock_guard<std::mutex> lock(state.cfg_mutex);
                 msg_copy = state.tx_message;
+                file_copy = state.tx_file_path;
             }
             cur_sps = state.sps.load();
             cur_gap = state.gap_symbols.load();
-            tx_signal = build_tx_signal(msg_copy, state.use_qpsk.load(), cur_sps, cur_gap,
-                                        state.amplitude.load(), state.preamble_mode.load(), msg_len);
+            int ptype = state.tx_payload_type.load();
+            if (ptype == 0)
+            {
+                tx_signal = build_tx_signal(msg_copy, state.use_qpsk.load(), cur_sps, cur_gap,
+                                            state.amplitude.load(), state.preamble_mode.load(), msg_len);
+            }
+            else
+            {
+                PacketType pt = (ptype == 2) ? PacketType::Image : PacketType::File;
+                tx_signal = build_tx_from_file(pt, file_copy, state.use_qpsk.load(), cur_sps, cur_gap,
+                                               state.amplitude.load(), state.preamble_mode.load(), msg_len);
+            }
             sig_pos = 0;
         }
 
